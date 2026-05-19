@@ -1,0 +1,31 @@
+{
+  "timestamp": "2025-11-17T21:04:19.289898",
+  "dataset": "NSL-KDD",
+  "models": [
+    {
+      "Model": "Random Forest",
+      "Accuracy": 0.7667228530872959,
+      "Precision": 0.96764633242776,
+      "Recall": 0.6106132626821476,
+      "F1-Score": 0.7487458793177584,
+      "ROC-AUC": 0.9505007985675767
+    },
+    {
+      "Model": "XGBoost",
+      "Accuracy": 0.8090400993612491,
+      "Precision": 0.9677490127248793,
+      "Recall": 0.6874464271799268,
+      "F1-Score": 0.8038635017540663,
+      "ROC-AUC": 0.9691604634114485
+    },
+    {
+      "Model": "Deep Neural Network",
+      "Accuracy": 0.7773243435060326,
+      "Precision": 0.9720845921450151,
+      "Recall": 0.6268214758824905,
+      "F1-Score": 0.7621754784915672,
+      "ROC-AUC": 0.9362702414595173
+    }
+  ],
+  "best_model": "XGBoost"
+}

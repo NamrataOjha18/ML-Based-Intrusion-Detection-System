@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>IDS/IPS API Test</title>
+    <style>
+        body { font-family: monospace; padding: 20px; background: #1e1e1e; color: #00ff00; }
+        button { padding: 10px 20px; margin: 5px; cursor: pointer; background: #3b82f6; color: white; border: none; border-radius: 4px; }
+        .result { margin: 10px 0; padding: 10px; background: #2d2d2d; border-left: 3px solid #00ff00; }
+        .error { border-left-color: #ff0000; color: #ff6b6b; }
+        .success { border-left-color: #00ff00; }
+    </style>
+</head>
+<body>
+    <h1>🔧 IDS/IPS API Connection Test</h1>
+    
+    <h2>Backend Tests</h2>
+    <button onclick="testHealth()">Test Health</button>
+    <button onclick="testInterfaces()">Test Interfaces</button>
+    <button onclick="testCreateSession()">Test Create Session</button>
+    <button onclick="testStartCapture()">Test Start Capture</button>
+    <button onclick="testStopCapture()">Test Stop Capture</button>
+    <button onclick="clearResults()">Clear Results</button>
+    
+    <div id="results"></div>
+
+    <script>
+        const API_URL = 'http://localhost:8000';
+        
+        function addResult(message, isError = false) {
+            const div = document.createElement('div');
+            div.className = isError ? 'result error' : 'result success';
+            div.innerHTML = `<strong>${new Date().toLocaleTimeString()}:</strong> ${message}`;
+            document.getElementById('results').appendChild(div);
+        }
+        
+        function clearResults() {
+            document.getElementById('results').innerHTML = '';
+        }
+        
+        async function testHealth() {
+            try {
+                const response = await fetch(`${API_URL}/health`);
+                const data = await response.json();
+                addResult(`✓ Health Check: ${data.status} - ${data.service}`);
+            } catch (error) {
+                addResult(`✗ Health Check Failed: ${error.message}`, true);
+            }
+        }
+        
+        async function testInterfaces() {
+            try {
+                const response = await fetch(`${API_URL}/api/traffic/interfaces`);
+                const data = await response.json();
+                addResult(`✓ Interfaces: Found ${data.interfaces.length} network interfaces`);
+            } catch (error) {
+                addResult(`✗ Interfaces Failed: ${error.message}`, true);
+            }
+        }
+        
+        async function testCreateSession() {
+            try {
+                const response = await fetch(`${API_URL}/api/traffic/sessions`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: 'BrowserTest_' + Date.now(),
+                        description: 'Test from browser',
+                        ml_enabled: true
+                    })
+                });
+                
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                }
+                
+                const data = await response.json();
+                addResult(`✓ Session Created: ID=${data.id}, Name=${data.name}`);
+                window.lastSessionId = data.id;
+            } catch (error) {
+                addResult(`✗ Create Session Failed: ${error.message}`, true);
+            }
+        }
+        
+        async function testStartCapture() {
+            try {
+                const sessionParam = window.lastSessionId ? `&session_id=${window.lastSessionId}` : '';
+                const response = await fetch(`${API_URL}/api/traffic/capture/start?session_name=BrowserCapture${sessionParam}`, {
+                    method: 'POST'
+                });
+                
+                if (!response.ok) {
+                    throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+                }
+                
+                const data = await response.json();
+                addResult(`✓ Capture Started: ${data.message} - Session: ${data.session_id}`);
+            } catch (error) {
+                addResult(`✗ Start Capture Failed: ${error.message}`, true);
+            }
+        }
+        
+        async function testStopCapture() {
+            try {
+                const response = await fetch(`${API_URL}/api/traffic/capture/stop`, {
+                    method: 'POST'
+                });
+                
+                const data = await response.json();
+                addResult(`✓ Capture Stopped: ${data.message}`);
+            } catch (error) {
+                addResult(`✗ Stop Capture Failed: ${error.message}`, true);
+            }
+        }
+        
+        // Auto-run health check on load
+        window.addEventListener('load', () => {
+            setTimeout(testHealth, 500);
+        });
+    </script>
+</body>
+</html>

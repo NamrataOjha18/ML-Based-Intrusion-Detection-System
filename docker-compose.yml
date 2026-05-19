@@ -1,0 +1,297 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: ids-postgres
+    environment:
+      POSTGRES_DB: ids_ips
+      POSTGRES_USER: ids_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - ids-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ids_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis Cache & Message Queue
+  redis:
+    image: redis:7-alpine
+    container_name: ids-redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    networks:
+      - ids-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # FastAPI Backend
+  backend:
+    build:
+      context: .
+      dockerfile: deployment/docker/backend.Dockerfile
+    container_name: ids-backend
+    environment:
+      DATABASE_URL: postgresql://ids_user:${POSTGRES_PASSWORD:-changeme}@postgres:5432/ids_ips
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-key-change-in-production}
+      ML_MODEL_PATH: /app/models
+      LOG_LEVEL: INFO
+    volumes:
+      - ./src:/app/src
+      - ./models:/app/models
+      - ./config:/app/config
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - ids-network
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Model Training Service
+  model-trainer:
+    build:
+      context: .
+      dockerfile: deployment/docker/trainer.Dockerfile
+    container_name: ids-model-trainer
+    environment:
+      DATABASE_URL: postgresql://ids_user:${POSTGRES_PASSWORD:-changeme}@postgres:5432/ids_ips
+      REDIS_URL: redis://redis:6379/0
+      GPU_ENABLED: "${GPU_ENABLED:-false}"
+    volumes:
+      - ./src:/app/src
+      - ./models:/app/models
+      - ./data:/app/data
+      - ./notebooks:/app/notebooks
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - ids-network
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    profiles:
+      - training
+
+  # TensorFlow Serving (Model Inference)
+  model-server:
+    image: tensorflow/serving:latest-gpu
+    container_name: ids-model-server
+    environment:
+      MODEL_NAME: ids_ensemble
+      MODEL_BASE_PATH: /models/ids_ensemble
+    volumes:
+      - ./models/serving:/models
+    ports:
+      - "8501:8501"  # REST API
+      - "8500:8500"  # gRPC
+    networks:
+      - ids-network
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Celery Worker (Background Tasks)
+  celery-worker:
+    build:
+      context: .
+      dockerfile: deployment/docker/backend.Dockerfile
+    container_name: ids-celery-worker
+    environment:
+      DATABASE_URL: postgresql://ids_user:${POSTGRES_PASSWORD:-changeme}@postgres:5432/ids_ips
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    volumes:
+      - ./src:/app/src
+      - ./models:/app/models
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - ids-network
+    command: celery -A src.common.celery_app worker --loglevel=info
+
+  # Federated Learning Coordinator
+  fl-coordinator:
+    build:
+      context: .
+      dockerfile: deployment/docker/fl_coordinator.Dockerfile
+    container_name: ids-fl-coordinator
+    environment:
+      REDIS_URL: redis://redis:6379/3
+      FL_ROUNDS: 100
+      CLIENTS_PER_ROUND: 5
+      AGGREGATION_METHOD: fedavg
+    volumes:
+      - ./src/federated:/app/federated
+      - ./models/federated:/app/models
+    ports:
+      - "8080:8080"
+    depends_on:
+      - redis
+    networks:
+      - ids-network
+    profiles:
+      - federated
+
+  # React Frontend
+  frontend:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+    container_name: ids-frontend
+    environment:
+      REACT_APP_API_URL: http://localhost:8000
+      REACT_APP_WS_URL: ws://localhost:8000/ws
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - ids-network
+
+  # Prometheus (Metrics)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ids-prometheus
+    volumes:
+      - ./deployment/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+    ports:
+      - "9090:9090"
+    networks:
+      - ids-network
+    profiles:
+      - monitoring
+
+  # Grafana (Dashboards)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ids-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./deployment/monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./deployment/monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - ids-network
+    profiles:
+      - monitoring
+
+  # Elasticsearch (Logging)
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: ids-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - xpack.security.enabled=false
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    networks:
+      - ids-network
+    profiles:
+      - logging
+
+  # Kibana (Log Visualization)
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    container_name: ids-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+    ports:
+      - "5601:5601"
+    depends_on:
+      - elasticsearch
+    networks:
+      - ids-network
+    profiles:
+      - logging
+
+  # Logstash (Log Aggregation)
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.11.0
+    container_name: ids-logstash
+    volumes:
+      - ./deployment/logging/logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+    ports:
+      - "5000:5000"
+    depends_on:
+      - elasticsearch
+    networks:
+      - ids-network
+    profiles:
+      - logging
+
+  # PCAP Processor (Data Pipeline)
+  pcap-processor:
+    build:
+      context: .
+      dockerfile: deployment/docker/pcap_processor.Dockerfile
+    container_name: ids-pcap-processor
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      OUTPUT_PATH: /app/output
+    volumes:
+      - ./data/pcaps:/app/input
+      - ./data/processed:/app/output
+      - ./src/data_pipeline:/app/src
+    depends_on:
+      - redis
+    networks:
+      - ids-network
+    profiles:
+      - processing
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  elasticsearch_data:
+
+networks:
+  ids-network:
+    driver: bridge
